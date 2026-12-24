@@ -50,7 +50,7 @@ pub fn probe(ffprobe: &Path, file: &Path) -> Result<Probe, String> {
         .output()
         .map_err(|e| tr!("ffprobe não rodou: {e}", "ffprobe failed to run: {e}"))?;
     if !out.status.success() {
-        return Err(format!("ffprobe falhou: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(tr!("ffprobe falhou: {}", "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| tr!("saída do ffprobe inválida: {e}", "invalid ffprobe output: {e}"))
 }
@@ -69,6 +69,26 @@ pub fn temp_path(file: &Path) -> PathBuf {
     file.with_extension("torii-tmp.mkv")
 }
 
+pub fn backup_path(file: &Path) -> PathBuf {
+    file.with_extension("torii-old.mkv")
+}
+
+pub fn recover_interrupted(file: &Path) -> bool {
+    let (tmp, old) = (temp_path(file), backup_path(file));
+    let mut restored = false;
+    if old.exists() {
+        if file.exists() {
+            let _ = std::fs::remove_file(&old);
+        } else if std::fs::rename(&old, file).is_ok() {
+            restored = true;
+        }
+    }
+    if file.exists() && tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    restored
+}
+
 pub fn run_and_replace(
     ffprobe: &Path,
     mut cmd: std::process::Command,
@@ -81,7 +101,7 @@ pub fn run_and_replace(
         let _ = std::fs::remove_file(&tmp);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-        return Err(ProcessError::Permanent(format!("ffmpeg falhou: {last}")));
+        return Err(ProcessError::Permanent(tr!("ffmpeg falhou: {last}", "ffmpeg failed: {last}")));
     }
 
     let ok = match (probe(ffprobe, &tmp), original.duration_secs()) {
@@ -96,7 +116,7 @@ pub fn run_and_replace(
     let before = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
     let after = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
 
-    let old = file.with_extension("torii-old.mkv");
+    let old = backup_path(file);
     if std::fs::rename(file, &old).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return Err(ProcessError::Retry);
@@ -112,4 +132,29 @@ pub fn run_and_replace(
 
 pub fn is_mkv(file: &Path) -> bool {
     file.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_from_an_interrupted_replace() {
+        let dir = std::env::temp_dir().join(format!("torii-recover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Show S01E01.mkv");
+
+        std::fs::write(backup_path(&file), "original").unwrap();
+        std::fs::write(temp_path(&file), "converted").unwrap();
+        assert!(recover_interrupted(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        assert!(!backup_path(&file).exists() && !temp_path(&file).exists());
+
+        std::fs::write(backup_path(&file), "older").unwrap();
+        assert!(!recover_interrupted(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        assert!(!backup_path(&file).exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

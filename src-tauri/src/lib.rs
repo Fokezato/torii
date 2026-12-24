@@ -139,7 +139,11 @@ pub fn run() {
 
             app.manage(state::AppState {
                 db: pool,
-                http: reqwest::Client::new(),
+                http: reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(15))
+                    .read_timeout(std::time::Duration::from_secs(60))
+                    .build()
+                    .expect("failed to build the HTTP client"),
                 activity: activity::ActivityLog::new(),
                 poll_lock: tokio::sync::Mutex::new(()),
                 torrent,
@@ -155,6 +159,7 @@ pub fn run() {
 
             tauri::async_runtime::spawn(engine::backfill_placeholder_episodes(app.handle().clone()));
             tauri::async_runtime::spawn(engine::backfill_series(app.handle().clone()));
+            postprocess::spawn_recovery(app.handle());
             engine::spawn_watched_cleanup_loop(app.handle().clone());
             engine::spawn_background_loop(app.handle().clone());
             engine::spawn_download_reconciler(app.handle().clone());

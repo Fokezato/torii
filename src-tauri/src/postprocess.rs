@@ -18,6 +18,35 @@ pub fn spawn_pending(app: &AppHandle, playing_path: Option<String>) {
     });
 }
 
+pub fn spawn_recovery(app: &AppHandle) {
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        recover_interrupted(&app).await;
+        RUNNING.store(false, Ordering::SeqCst);
+    });
+}
+
+async fn recover_interrupted(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(episodes) = db::episodes::list_available(&state.db).await else { return };
+    for ep in episodes {
+        let Some(path) = ep.item_path.clone().map(PathBuf::from) else { continue };
+        let restored = tauri::async_runtime::spawn_blocking(move || crate::media_file::recover_interrupted(&path))
+            .await
+            .unwrap_or(false);
+        if restored {
+            let label = label_of(&ep);
+            state.activity.info(tr!(
+                "Arquivo original recuperado depois de uma conversão interrompida: {label}",
+                "Original file restored after an interrupted conversion: {label}"
+            ));
+        }
+    }
+}
+
 fn label_of(ep: &db::episodes::Episode) -> String {
     ep.name.clone().unwrap_or_else(|| tr!("episódio #{}", "episode #{}", ep.id))
 }

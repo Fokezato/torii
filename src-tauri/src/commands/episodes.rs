@@ -49,7 +49,7 @@ pub async fn cancel_episode_download(
 #[tauri::command]
 pub async fn set_episode_watched(state: State<'_, AppState>, episode_id: i64, watched: bool) -> Result<(), AppError> {
     if watched {
-        sqlx::query("UPDATE episodes SET watched_at = COALESCE(watched_at, ?) WHERE id = ?")
+        sqlx::query("UPDATE episodes SET watched_at = ? WHERE id = ? AND (watched_at IS NULL OR watched_at < available_at)")
             .bind(chrono::Utc::now().to_rfc3339())
             .bind(episode_id)
             .execute(&state.db)

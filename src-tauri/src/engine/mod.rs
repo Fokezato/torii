@@ -1,5 +1,6 @@
 use crate::{db, jellyfin, notify, sources::nyaa, state::AppState};
-use std::path::PathBuf;
+use futures::StreamExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -30,7 +31,7 @@ pub async fn start_download(
                 state.activity.error(tr!("Erro ao salvar estado de download de \"{clean_title}\": {e}", "Failed to save download state of \"{clean_title}\": {e}"));
                 return;
             }
-            state.activity.info(format!("Iniciado download: {clean_title}"));
+            state.activity.info(tr!("Iniciado download: {clean_title}", "Download started: {clean_title}"));
             if notify_found {
                 notify::notify(
                     app,
@@ -142,29 +143,29 @@ fn nothing_matching(
     )
 }
 
-async fn retry_pack_errors(app: &AppHandle, state: &AppState, watch: &db::watches::Watch) {
+async fn retry_failed_downloads(state: &AppState, watch: &db::watches::Watch) {
+    const CONCURRENCY: usize = 4;
     let Ok(episodes) = db::episodes::list_for_watch(&state.db, watch.id).await else { return };
-    for ep in episodes.into_iter().filter(|e| e.status == "error") {
-        let (Some(index), Some(magnet)) = (ep.file_index, ep.magnet_uri.as_deref()) else { continue };
+    let retries = episodes.into_iter().filter(|e| e.status == "error").map(|ep| async move {
+        let Some(magnet) = ep.magnet_uri.as_deref() else { return };
         if watch.streaming {
             let _ = db::episodes::mark_ready(&state.db, ep.id).await;
-            continue;
+            return;
         }
-        let name = ep.name.clone().unwrap_or_default();
-        start_download(
-            app,
-            state,
-            ep.id,
-            &watch.title,
-            &name,
-            magnet,
-            &watch.folder,
-            watch.cover_url.clone(),
-            false,
-            Some(index as usize),
-        )
-        .await;
-    }
+        let file_index = ep.file_index.map(|i| i as usize);
+        match state.torrent.add_download(ep.id, magnet, &watch.folder, file_index).await {
+            Ok(info_hash) => {
+                if db::episodes::mark_downloading(&state.db, ep.id, &info_hash).await.is_ok() {
+                    let title = notify_episode_title(&watch.title, ep.name.as_deref().unwrap_or_default());
+                    state.activity.info(tr!("Download retomado: {title}", "Download resumed: {title}"));
+                }
+            }
+            Err(e) => {
+                let _ = db::episodes::mark_error(&state.db, ep.id, &e.to_string()).await;
+            }
+        }
+    });
+    futures::stream::iter(retries.collect::<Vec<_>>()).buffer_unordered(CONCURRENCY).collect::<Vec<()>>().await;
 }
 
 async fn normalize_movie_episodes(state: &AppState, watch: &db::watches::Watch) {
@@ -340,6 +341,7 @@ pub async fn poll_watch(app: &AppHandle, state: &AppState, watch: &db::watches::
     if watch.is_movie() {
         normalize_movie_episodes(state, watch).await;
     }
+    retry_failed_downloads(state, watch).await;
     let audio_langs = split_langs(&watch.audio_lang);
     let sub_langs = split_langs(&watch.sub_lang);
 
@@ -419,7 +421,7 @@ pub async fn poll_watch(app: &AppHandle, state: &AppState, watch: &db::watches::
                 if episode.status == "error" {
                     state.activity.info(tr!("Tentando de novo: {clean_title}", "Retrying: {clean_title}"));
                 } else {
-                    state.activity.info(format!("Encontrado: {clean_title}"));
+                    state.activity.info(tr!("Encontrado: {clean_title}", "Found: {clean_title}"));
                 }
                 if let Err(e) = db::episodes::switch_source(
                     &state.db,
@@ -486,7 +488,6 @@ pub async fn poll_watch(app: &AppHandle, state: &AppState, watch: &db::watches::
         }
     }
 
-    retry_pack_errors(app, state, watch).await;
     let from_packs = if watch.is_movie() {
         assign_movie(app, state, watch, &result.batches).await
     } else {
@@ -528,7 +529,7 @@ pub async fn resume_pending_downloads(app: AppHandle) {
         }
     }
 
-    let notify_individually = pending.len() <= 1;
+    let notify_individually = pending.len() <= 1 && pending.iter().all(|e| e.status == "found");
 
     for ep in pending {
         let (Some(magnet), Some(save_path)) = (ep.magnet_uri.as_deref(), ep.save_path.as_deref()) else {
@@ -1008,7 +1009,7 @@ async fn remove_episode(
 
     if let Some(path) = &ep.item_path {
         if let Err(e) = tokio::fs::remove_file(path).await {
-            if e.kind() != std::io::ErrorKind::NotFound {
+            if e.kind() != std::io::ErrorKind::NotFound || storage_offline(ep) {
                 state.activity.error(tr!("Erro ao apagar arquivo de \"{clean_title}\": {e}", "Failed to delete file of \"{clean_title}\": {e}"));
                 return false;
             }
@@ -1060,13 +1061,23 @@ pub async fn repair_missing_item_paths(state: &AppState) {
     }
 }
 
+fn storage_offline(ep: &db::episodes::Episode) -> bool {
+    let Some(folder) = ep.save_path.as_deref().or(ep.item_path.as_deref()).map(Path::new) else { return false };
+    if cfg!(windows) {
+        folder.ancestors().last().is_some_and(|root| root.has_root() && !root.exists())
+    } else {
+        !folder.exists() && folder.parent().is_some_and(|library| !library.exists())
+    }
+}
+
 pub async fn reconcile_missing_files(state: &AppState, episodes: &mut [db::episodes::Episode]) {
     for ep in episodes.iter_mut().filter(|e| e.status == "available") {
         let Some(path) = ep.item_path.as_deref() else { continue };
         let file = std::path::Path::new(path);
         if file.exists()
-            || file.with_extension("torii-old.mkv").exists()
-            || file.with_extension("torii-tmp.mkv").exists()
+            || crate::media_file::backup_path(file).exists()
+            || crate::media_file::temp_path(file).exists()
+            || storage_offline(ep)
         {
             continue;
         }
@@ -1185,18 +1196,23 @@ pub async fn cleanup_once(state: &AppState, playing_path: Option<String>) {
         {
             continue;
         }
+        if storage_offline(&ep) {
+            continue;
+        }
         let Ok(watch) = db::watches::get(&state.db, ep.watch_id).await else {
             continue;
         };
 
         let retention = watch.delete_after_days.or(global_default).filter(|d| *d > 0);
-        let expired_days = match (retention, parse(ep.available_at.as_deref())) {
+        let available_at = parse(ep.available_at.as_deref());
+        let expired_days = match (retention, available_at) {
             (Some(days), Some(available_at)) if (now - available_at).num_days() >= days => Some(days),
             _ => None,
         };
         let watched_long_ago = parse(ep.watched_at.as_deref()).is_some_and(|watched_at| {
             watch.streaming
                 || (watch.delete_after_watched.unwrap_or(delete_after_watched)
+                    && available_at.is_none_or(|a| watched_at >= a)
                     && now - watched_at >= WATCHED_DELETE_DELAY)
         });
         if expired_days.is_none() && !watched_long_ago {
@@ -1227,7 +1243,7 @@ pub async fn cleanup_watched_streams(state: &AppState, playing: Option<&str>) {
             continue;
         }
         let Ok(watch) = db::watches::get(&state.db, ep.watch_id).await else { continue };
-        if !watch.streaming {
+        if !watch.streaming || storage_offline(&ep) {
             continue;
         }
         let _ = state.torrent.remove(ep.id, true).await;

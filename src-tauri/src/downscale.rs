@@ -23,12 +23,12 @@ impl Encoder {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Encoder::Nvenc => "NVIDIA",
-            Encoder::Qsv => "Intel",
-            Encoder::Amf => "AMD",
-            Encoder::SvtAv1 => "processador",
+            Encoder::Nvenc => "NVIDIA".to_string(),
+            Encoder::Qsv => "Intel".to_string(),
+            Encoder::Amf => "AMD".to_string(),
+            Encoder::SvtAv1 => tr!("processador", "CPU"),
         }
     }
 
